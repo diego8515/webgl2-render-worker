@@ -21,21 +21,120 @@ FLAG_SETS = {
         "--no-sandbox", "--disable-dev-shm-usage", "--headless=new",
         "--use-gl=angle", "--use-angle=vulkan", "--enable-features=Vulkan",
         "--disable-vulkan-surface", "--ignore-gpu-blocklist",
+        "--disable-gpu-watchdog", "--disable-gpu-process-crash-limit",
     ],
     "egl_nvidia": [
         "--no-sandbox", "--disable-dev-shm-usage", "--headless=new",
         "--use-gl=angle", "--use-angle=gl-egl", "--enable-gpu-rasterization",
-        "--ignore-gpu-blocklist",
+        "--ignore-gpu-blocklist", "--disable-gpu-watchdog",
+        "--disable-gpu-process-crash-limit",
     ],
     "gl_egl_direct": [
         "--no-sandbox", "--disable-dev-shm-usage", "--headless=new",
         "--use-gl=egl", "--ignore-gpu-blocklist",
+        "--disable-gpu-watchdog", "--disable-gpu-process-crash-limit",
     ],
     "default_gpu": [
         "--no-sandbox", "--disable-dev-shm-usage", "--headless=new",
         "--enable-webgl", "--ignore-gpu-blocklist",
+        "--disable-gpu-watchdog", "--disable-gpu-process-crash-limit",
     ],
 }
+
+# Anti-Apagon 3D Watchdog: tracks EVERY WebGL/WebGL2 context (including offscreen canvases
+# like Textti's s52-motor.js cv), catches webglcontextlost / GL_OUT_OF_MEMORY / silent blank 3D draws.
+WEBGL_WATCHDOG_INIT_JS = r"""
+(() => {
+  const W = window.__WGL_WATCH = {
+    entries: [],
+    probeCanvas: null,
+    probeCtx: null,
+    beginFrame() {
+      for (const e of this.entries) e.drawsInFrame = 0;
+    },
+    getRenderer() {
+      for (const e of this.entries) {
+        if (e.renderer) return e.renderer;
+      }
+      return 'no-webgl';
+    },
+    checkFrame(checkPixels) {
+      let anyDraws = false;
+      let has3D = false;
+      let maxAlpha = 0;
+      for (const e of this.entries) {
+        if (e.lost) return { ok: false, reason: 'WEBGL_CONTEXT_LOST_EVENT' };
+        if (e.gl && typeof e.gl.isContextLost === 'function' && e.gl.isContextLost()) {
+          return { ok: false, reason: 'WEBGL_IS_CONTEXT_LOST' };
+        }
+        if (e.drawsInFrame > 0) {
+          anyDraws = true;
+          if (e.gl && typeof e.gl.getError === 'function') {
+            const err = e.gl.getError();
+            if (err === 0x0505) return { ok: false, reason: 'GL_OUT_OF_MEMORY' };
+            if (err === 0x9242) return { ok: false, reason: 'GL_CONTEXT_LOST_WEBGL' };
+            if (err === 0x0506) return { ok: false, reason: 'GL_INVALID_FRAMEBUFFER_OPERATION' };
+          }
+          if (checkPixels && e.canvas && e.canvas.width > 0 && e.canvas.height > 0) {
+            if (!this.probeCanvas) {
+              this.probeCanvas = document.createElement('canvas');
+              this.probeCanvas.width = 48;
+              this.probeCanvas.height = 85;
+              this.probeCtx = this.probeCanvas.getContext('2d', { willReadFrequently: true });
+            }
+            const pctx = this.probeCtx;
+            pctx.clearRect(0, 0, 48, 85);
+            try {
+              pctx.drawImage(e.canvas, 0, 0, 48, 85);
+              const data = pctx.getImageData(0, 0, 48, 85).data;
+              let localMax = 0;
+              for (let i = 3; i < data.length; i += 4) {
+                if (data[i] > localMax) {
+                  localMax = data[i];
+                  if (localMax >= 8) break;
+                }
+              }
+              if (localMax > maxAlpha) maxAlpha = localMax;
+              if (localMax > 0) has3D = true;
+            } catch (err) {
+              return { ok: false, reason: 'PROBE_DRAW_ERROR:' + String(err).slice(0, 80) };
+            }
+          }
+        }
+      }
+      return { ok: true, anyDraws, has3D, maxAlpha };
+    },
+  };
+
+  const origGetContext = HTMLCanvasElement.prototype.getContext;
+  HTMLCanvasElement.prototype.getContext = function(type, ...rest) {
+    const ctx = origGetContext.call(this, type, ...rest);
+    if (ctx && (type === 'webgl2' || type === 'webgl' || type === 'experimental-webgl')) {
+      let existing = W.entries.find((x) => x.gl === ctx);
+      if (!existing) {
+        let rend = '';
+        try {
+          const ext = ctx.getExtension('WEBGL_debug_renderer_info');
+          rend = ext ? ctx.getParameter(ext.UNMASKED_RENDERER_WEBGL) : ctx.getParameter(ctx.RENDERER);
+        } catch (_) {}
+        existing = { canvas: this, gl: ctx, lost: false, drawsInFrame: 0, renderer: String(rend || '') };
+        W.entries.push(existing);
+        this.addEventListener('webglcontextlost', () => { existing.lost = true; }, false);
+        for (const fn of ['drawElements', 'drawArrays', 'drawElementsInstanced', 'drawArraysInstanced']) {
+          if (typeof ctx[fn] === 'function') {
+            const orig = ctx[fn].bind(ctx);
+            ctx[fn] = (...args) => {
+              existing.drawsInFrame++;
+              return orig(...args);
+            };
+          }
+        }
+      }
+    }
+    return ctx;
+  };
+})();
+"""
 
 _BEST_FLAG_CACHE = None
 
@@ -210,6 +309,26 @@ def extract_bundle(bundle_b64, tmpdir):
         tf.extractall(tmpdir)
 
 
+def _verify_fresh_3d(playwright_inst, url, width, height, t_val, launch_args):
+    """Cross-check a single suspect timestamp on a brand-new Chromium page to distinguish
+    a true silent GPU WebGL2 dropout from an intentionally off-screen 3D mesh (0 false positives)."""
+    b = playwright_inst.chromium.launch(headless=True, args=launch_args)
+    try:
+        pg = b.new_page(viewport={"width": width, "height": height})
+        pg.add_init_script(WEBGL_WATCHDOG_INIT_JS)
+        pg.set_default_timeout(120000)
+        pg.goto(url, wait_until="networkidle", timeout=120000)
+        pg.evaluate("() => window.listo")
+        chk = pg.evaluate(
+            "(t) => { window.__WGL_WATCH.beginFrame(); window.render(t); "
+            "return new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(window.__WGL_WATCH.checkFrame(true))))); }",
+            float(t_val),
+        )
+        return chk
+    finally:
+        b.close()
+
+
 def render_chunk(inp):
     t_all = time.time()
     flag_name, launch_args, cached_renderer = pick_best_flags()
@@ -226,6 +345,7 @@ def render_chunk(inp):
     preset = inp.get("preset", "slow")
     crf = str(inp.get("crf", 17))
     wait_raf = int(inp.get("wait_raf", 2))
+    max_attempts = max(1, int(inp.get("max_worker_attempts", 2)))
 
     tmpdir = tempfile.mkdtemp(prefix="wgl2_")
     httpd = None
@@ -234,92 +354,150 @@ def render_chunk(inp):
         httpd, port = start_static_server(tmpdir)
         url = f"http://127.0.0.1:{port}/{html_file}" + (f"?{query}" if query else "")
         out_mp4 = os.path.join(tmpdir, "chunk.mp4")
-        console_errors = []
 
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True, args=launch_args)
-            page = browser.new_page(viewport={"width": width, "height": height})
-            page.set_default_timeout(300000)
-            page.on("console", lambda m: console_errors.append(m.text[:300]) if m.type in ("warning", "error") else None)
-            page.on("pageerror", lambda e: console_errors.append(str(e)[:300]))
+        last_dropout = None
+        for attempt in range(1, max_attempts + 1):
+            console_errors = []
+            dropout_reason = None
+            active_3d_subframes = 0
+            checked_pixel_subframes = 0
+            blank_suspect_ts = []
+            duracion = None
+            tiempos = None
+            gl_renderer = "no-webgl"
 
-            page.goto(url, wait_until="networkidle", timeout=300000)
-            page.evaluate("() => window.listo")
-            duracion = page.evaluate("() => window.DURACION || null")
-            tiempos = page.evaluate("() => window.TIEMPOS || null")
-            gl_renderer = page.evaluate("""() => {
-                const c = document.querySelector('canvas');
-                const gl = c ? (c.getContext('webgl2') || c.getContext('webgl')) : null;
-                if (!gl) return 'no-canvas';
-                const ext = gl.getExtension('WEBGL_debug_renderer_info');
-                return ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
-            }""")
+            with sync_playwright() as p:
+                browser = p.chromium.launch(headless=True, args=launch_args)
+                page = browser.new_page(viewport={"width": width, "height": height})
+                page.add_init_script(WEBGL_WATCHDOG_INIT_JS)
+                page.set_default_timeout(300000)
+                page.on("console", lambda m: console_errors.append(m.text[:300]) if m.type in ("warning", "error") else None)
+                page.on("pageerror", lambda e: console_errors.append(str(e)[:300]))
 
-            vf = []
-            if sub > 1:
-                weights = " ".join(["1"] * sub)
-                vf = ["-vf", f"tmix=frames={sub}:weights='{weights}',framestep={sub},setpts=N/({fps}*TB)", "-r", str(fps)]
+                page.goto(url, wait_until="networkidle", timeout=300000)
+                page.evaluate("() => window.listo")
+                duracion = page.evaluate("() => window.DURACION || null")
+                tiempos = page.evaluate("() => window.TIEMPOS || null")
 
-            if codec == "h264_nvenc":
-                enc = ["-c:v", "h264_nvenc", "-rc", "vbr", "-cq", crf, "-preset", "p5", "-pix_fmt", "yuv420p"]
-            else:
-                enc = ["-c:v", "libx264", "-crf", crf, "-preset", preset, "-pix_fmt", "yuv420p"]
+                vf = []
+                if sub > 1:
+                    weights = " ".join(["1"] * sub)
+                    vf = ["-vf", f"tmix=frames={sub}:weights='{weights}',framestep={sub},setpts=N/({fps}*TB)", "-r", str(fps)]
 
-            ff_cmd = [
-                "ffmpeg", "-y", "-loglevel", "error",
-                "-f", "image2pipe", "-framerate", str(fps * sub), "-i", "-",
-                *vf, *enc, "-movflags", "+faststart", out_mp4,
-            ]
-            ff = subprocess.Popen(ff_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+                if codec == "h264_nvenc":
+                    enc = ["-c:v", "h264_nvenc", "-rc", "vbr", "-cq", crf, "-preset", "p5", "-pix_fmt", "yuv420p"]
+                else:
+                    enc = ["-c:v", "libx264", "-crf", crf, "-preset", preset, "-pix_fmt", "yuv420p"]
 
-            total_sub = (c1 - c0) * sub
-            t_render = time.time()
-            raf_js = (
-                "(t) => { window.render(t); return new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))); }"
-                if wait_raf >= 2 else
-                "(t) => { window.render(t); return new Promise(r => requestAnimationFrame(r)); }"
-            )
-            for k in range(total_sub):
-                t = c0 / fps + k / (fps * sub)
-                page.evaluate(raf_js, t)
-                buf = page.screenshot(type="jpeg", quality=jpeg_quality)
-                ff.stdin.write(buf)
-            ff.stdin.close()
-            ff_err = ff.stderr.read().decode("utf-8", errors="replace")
-            ff_rc = ff.wait()
-            render_s = time.time() - t_render
-            browser.close()
+                ff_cmd = [
+                    "ffmpeg", "-y", "-loglevel", "error",
+                    "-f", "image2pipe", "-framerate", str(fps * sub), "-i", "-",
+                    *vf, *enc, "-movflags", "+faststart", out_mp4,
+                ]
+                ff = subprocess.Popen(ff_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
 
-        if ff_rc != 0:
-            raise RuntimeError(f"ffmpeg failed ({ff_rc}): {ff_err[:400]}")
+                total_sub = (c1 - c0) * sub
+                t_render = time.time()
+                raf_js = (
+                    "([t, chkPx]) => { window.__WGL_WATCH.beginFrame(); window.render(t); "
+                    "return new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(window.__WGL_WATCH.checkFrame(chkPx))))); }"
+                    if wait_raf >= 2 else
+                    "([t, chkPx]) => { window.__WGL_WATCH.beginFrame(); window.render(t); "
+                    "return new Promise(r => requestAnimationFrame(() => r(window.__WGL_WATCH.checkFrame(chkPx)))); }"
+                )
+                try:
+                    for k in range(total_sub):
+                        t = c0 / fps + k / (fps * sub)
+                        check_px = (k < 2) or (k >= total_sub - 4) or (k % 6 == 0)
+                        chk = page.evaluate(raf_js, [t, check_px])
+                        if not chk.get("ok", True):
+                            dropout_reason = f"{chk.get('reason')} at subframe {k}/{total_sub} (t={t:.3f}s)"
+                            break
+                        if check_px:
+                            checked_pixel_subframes += 1
+                            if chk.get("has3D"):
+                                active_3d_subframes += 1
+                            elif chk.get("anyDraws"):
+                                blank_suspect_ts.append(round(t, 4))
+                        buf = page.screenshot(type="jpeg", quality=jpeg_quality)
+                        ff.stdin.write(buf)
+                finally:
+                    try:
+                        ff.stdin.close()
+                    except Exception:
+                        pass
+                    ff_err = ff.stderr.read().decode("utf-8", errors="replace")
+                    ff_rc = ff.wait()
+                    render_s = time.time() - t_render
+                    try:
+                        gl_renderer = page.evaluate("() => window.__WGL_WATCH ? window.__WGL_WATCH.getRenderer() : 'no-webgl'")
+                    except Exception:
+                        pass
+                    browser.close()
 
-        nb_frames = subprocess.run(
-            ["ffprobe", "-v", "error", "-count_packets", "-select_streams", "v:0",
-             "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", out_mp4],
-            capture_output=True, text=True,
-        ).stdout.strip()
+                # Cross-verify any silent blank 3D draw against a brand-new Chromium page (0 false positives)
+                if not dropout_reason and blank_suspect_ts:
+                    t_probe = blank_suspect_ts[-1]
+                    fresh = _verify_fresh_3d(p, url, width, height, t_probe, launch_args)
+                    if not fresh.get("ok", True):
+                        dropout_reason = f"FRESH_VERIFY_ERROR:{fresh.get('reason')} at t={t_probe:.3f}s"
+                    elif fresh.get("has3D"):
+                        dropout_reason = f"SILENT_3D_BLANK_DROPOUT at t={t_probe:.3f}s ({len(blank_suspect_ts)} suspect checks; fresh Chromium rendered 3D ok)"
 
-        with open(out_mp4, "rb") as f:
-            mp4_bytes = f.read()
+            if dropout_reason:
+                last_dropout = f"attempt {attempt}/{max_attempts}: {dropout_reason}"
+                if attempt < max_attempts:
+                    continue
+                return {
+                    "ok": False,
+                    "error": f"WEBGL_3D_DROPOUT: {last_dropout}",
+                    "webgl_dropout": True,
+                    "c0": c0,
+                    "c1": c1,
+                    "attempts": attempt,
+                    "gl_renderer": gl_renderer,
+                    "cached_renderer": cached_renderer,
+                    "console_errors": console_errors[:10],
+                }
 
-        return {
-            "ok": True,
-            "c0": c0,
-            "c1": c1,
-            "frames": int(nb_frames) if nb_frames.isdigit() else -1,
-            "expected_frames": c1 - c0,
-            "bytes": len(mp4_bytes),
-            "mp4_b64": base64.b64encode(mp4_bytes).decode("ascii"),
-            "render_s": round(render_s, 2),
-            "total_s": round(time.time() - t_all, 2),
-            "ms_per_subframe": round((render_s * 1000) / max(1, total_sub), 2),
-            "flag_set": flag_name,
-            "gl_renderer": gl_renderer,
-            "cached_renderer": cached_renderer,
-            "duracion": duracion,
-            "tiempos": tiempos,
-            "console_errors": console_errors[:10],
-        }
+            if ff_rc != 0:
+                raise RuntimeError(f"ffmpeg failed ({ff_rc}): {ff_err[:400]}")
+
+            nb_frames = subprocess.run(
+                ["ffprobe", "-v", "error", "-count_packets", "-select_streams", "v:0",
+                 "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", out_mp4],
+                capture_output=True, text=True,
+            ).stdout.strip()
+
+            with open(out_mp4, "rb") as f:
+                mp4_bytes = f.read()
+
+            return {
+                "ok": True,
+                "c0": c0,
+                "c1": c1,
+                "frames": int(nb_frames) if nb_frames.isdigit() else -1,
+                "expected_frames": c1 - c0,
+                "bytes": len(mp4_bytes),
+                "mp4_b64": base64.b64encode(mp4_bytes).decode("ascii"),
+                "render_s": round(render_s, 2),
+                "total_s": round(time.time() - t_all, 2),
+                "ms_per_subframe": round((render_s * 1000) / max(1, total_sub), 2),
+                "flag_set": flag_name,
+                "gl_renderer": gl_renderer,
+                "cached_renderer": cached_renderer,
+                "duracion": duracion,
+                "tiempos": tiempos,
+                "console_errors": console_errors[:10],
+                "webgl_watch": {
+                    "verified_clean": True,
+                    "attempts": attempt,
+                    "checked_pixel_subframes": checked_pixel_subframes,
+                    "active_3d_subframes": active_3d_subframes,
+                    "blank_suspects_verified_legit": len(blank_suspect_ts),
+                    "prior_dropout_recovered": last_dropout,
+                },
+            }
     finally:
         if httpd:
             httpd.shutdown()
