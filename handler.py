@@ -1,4 +1,5 @@
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import functools
 import glob
 import http.server
@@ -356,8 +357,10 @@ def render_photos(inp):
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def handler(event):
-    inp = event.get("input", {})
+_PW_POOL = ThreadPoolExecutor(max_workers=1)
+
+
+def _dispatch(inp):
     mode = inp.get("mode", "probe")
     if mode == "probe":
         return run_probe()
@@ -366,6 +369,12 @@ def handler(event):
     if mode == "render_photos":
         return render_photos(inp)
     return {"ok": False, "error": f"Unknown mode: {mode}"}
+
+
+def handler(event):
+    inp = event.get("input", {})
+    # Run sync Playwright on a clean worker thread outside RunPod's asyncio event loop
+    return _PW_POOL.submit(_dispatch, inp).result()
 
 
 if __name__ == "__main__":
